@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -91,7 +92,11 @@ import androidx.core.net.toUri
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -116,7 +121,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ResidentService.start(this)
         setContent {
             MaterialTheme(colorScheme = VoiceClockColors) {
                 VoiceClockScreen(notificationsVisible, ::requestNotificationPermission, ::openNotificationSettings)
@@ -129,10 +133,14 @@ class MainActivity : ComponentActivity() {
         isVisible = true
         refreshNotificationVisibility()
         lifecycleScope.launch {
-            AnnouncementScheduler.reschedule(this@MainActivity)
-            val settings = SettingsStore.get(this@MainActivity)
-            if (settings.announcementsEnabled || settings.batteryEnabled) requestNotificationPermission()
-            ResidentService.requestBatteryCheck("activity-resumed")
+            try {
+                val settings = voiceClock.syncBackground(allowServiceStart = true)
+                if (settings.needsBackground && isVisible) requestNotificationPermission()
+                if (settings.batteryEnabled) ResidentService.requestBatteryCheck("activity-resumed")
+            } catch (error: IOException) {
+                Log.w("MainActivity", "Unable to restore reminders", error)
+                Toast.makeText(this@MainActivity, "后台计划恢复失败，请重新打开应用", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -177,7 +185,7 @@ private fun VoiceClockScreen(
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings by remember(context) { SettingsStore.flow(context) }.collectAsState(initial = AppSettings())
+    val settings by remember(context) { SettingsStore.flow(context) }.collectAsStateWithLifecycle(initialValue = AppSettings())
     var now by remember { mutableStateOf(Instant.now()) }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val tabFocus = remember { List(3) { FocusRequester() } }
@@ -188,6 +196,7 @@ private fun VoiceClockScreen(
     var showResetDialog by remember { mutableStateOf(false) }
     var showSimulationDialog by remember { mutableStateOf(false) }
     var showBatteryOptimizationDialog by remember { mutableStateOf(false) }
+    var showBackgroundStatus by remember { mutableStateOf(false) }
     var simulation by remember { mutableStateOf(SimulationState()) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
     var playingText by remember { mutableStateOf<String?>(null) }
@@ -205,10 +214,13 @@ private fun VoiceClockScreen(
         if (settings.announcementsEnabled) onRequestNotificationPermission()
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = Instant.now()
-            delay(1_000)
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                now = Instant.now()
+                delay(1_000)
+            }
         }
     }
 
@@ -220,15 +232,16 @@ private fun VoiceClockScreen(
         winterStart,
     )
     val upcoming = remember(
-        now.epochSecond / 60,
         settings.announcementsEnabled,
+        settings.plannedAtMillis,
         settings.summerStart,
         settings.winterStart,
         settings.summerMask,
         settings.winterMask,
     ) {
-        if (settings.announcementsEnabled) {
-            upcomingAnnouncements(now, summerStart, winterStart, settings.summerMask, settings.winterMask)
+        if (settings.announcementsEnabled && settings.plannedAtMillis > 0L) {
+            val first = Instant.ofEpochMilli(settings.plannedAtMillis)
+            upcomingAnnouncements(first, summerStart, winterStart, settings.summerMask, settings.winterMask)
         } else {
             emptyList()
         }
@@ -272,7 +285,7 @@ private fun VoiceClockScreen(
     }
     val playAnnouncement: (Int) -> Unit = { playPreview(VoiceAssets.announcements[it], ClockLogic.announcementText(it)) }
     val playBattery: () -> Unit = { playPreview(R.raw.battery_low, ClockLogic.batteryText()) }
-    val reschedule: suspend () -> Unit = { AnnouncementScheduler.reschedule(context) }
+    val reschedule: suspend () -> Unit = { context.voiceClock.syncBackground(allowServiceStart = MainActivity.isVisible) }
 
     Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
         BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -300,7 +313,7 @@ private fun VoiceClockScreen(
                             upcoming = upcoming,
                             onListenNext = { upcoming.firstOrNull()?.let { playAnnouncement(ClockLogic.announcementSlot(it)) } },
                         )
-                        if (settings.residentServiceFailed) {
+                        if (settings.needsBackground && settings.residentServiceFailed) {
                             Notice("常驻后台服务未能自动启动，重新打开应用或调整系统自启动设置后可恢复。")
                         }
                         if ((settings.announcementsEnabled || settings.batteryEnabled) && !notificationsVisible) {
@@ -352,6 +365,7 @@ private fun VoiceClockScreen(
                                 onAnnouncementsEnabled = { enabled ->
                                     save {
                                         SettingsStore.setAnnouncementsEnabled(context, enabled)
+                                        reschedule()
                                         if (enabled && !AnnouncementScheduler.canSchedule(context)) {
                                             context.startActivity(
                                                 Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
@@ -359,7 +373,6 @@ private fun VoiceClockScreen(
                                                 },
                                             )
                                         }
-                                        reschedule()
                                     }
                                 },
                                 onEditingSummer = { editingSummer = it },
@@ -394,10 +407,8 @@ private fun VoiceClockScreen(
                                 onEnabled = { enabled ->
                                     save {
                                         SettingsStore.setBatteryEnabled(context, enabled)
-                                        if (enabled) {
-                                            BatteryWorker.schedule(context)
-                                            onRequestNotificationPermission()
-                                        } else BatteryWorker.cancel(context)
+                                        reschedule()
+                                        if (enabled) onRequestNotificationPermission()
                                     }
                                 },
                                 onThresholdChange = { thresholdDraft = it },
@@ -445,6 +456,7 @@ private fun VoiceClockScreen(
                         ) {
                             Text(if (saveStatus == "已自动保存") "✓ $saveStatus" else saveStatus, modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             MoreActions(
+                                onBackgroundStatus = { showBackgroundStatus = true },
                                 onBatteryOptimization = {
                                     val pm = context.getSystemService(PowerManager::class.java)
                                     if (pm.isIgnoringBatteryOptimizations(context.packageName)) {
@@ -523,7 +535,6 @@ private fun VoiceClockScreen(
                     stopPreview()
                     save {
                         SettingsStore.reset(context)
-                        BatteryWorker.cancel(context)
                         reschedule()
                         editingSummer = null
                         morning = true
@@ -540,11 +551,43 @@ private fun VoiceClockScreen(
         )
     }
 
+    if (showBackgroundStatus) {
+        val ready by ResidentService.ready.collectAsState()
+        val exempt = context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
+        val restricted = Build.VERSION.SDK_INT >= 28 &&
+            context.getSystemService(android.app.ActivityManager::class.java).isBackgroundRestricted
+        val service = when {
+            !settings.needsBackground -> "功能已关闭"
+            ready -> "运行中"
+            settings.residentServiceFailed -> "启动失败"
+            else -> "未就绪"
+        }
+        AlertDialog(
+            onDismissRequest = { showBackgroundStatus = false },
+            title = { Text("后台运行状态") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("常驻服务 · $service")
+                    Text("通知 · " + if (notificationsVisible) "已开启" else "未开启")
+                    Text(residentNotificationText(settings.announcementsEnabled, settings.plannedAtMillis))
+                    if (settings.announcementsEnabled) {
+                        Text(if (AnnouncementScheduler.canSchedule(context)) "允许精确闹钟" else "非精确调度，可能延迟或漏报")
+                    }
+                    Text(batteryStatusText(settings))
+                    Text(if (exempt) "已加入电池优化白名单" else "受系统电池优化管理")
+                    if (restricted) Text("系统已限制本应用后台运行")
+                    Text("华为 / 荣耀可在启动管理中允许自启动、关联启动和后台活动，并锁定最近任务。强行停止后请重新打开应用。")
+                }
+            },
+            confirmButton = { TextButton(onClick = { showBackgroundStatus = false }) { Text("关闭") } },
+        )
+    }
+
     if (showBatteryOptimizationDialog) {
         AlertDialog(
             onDismissRequest = { showBatteryOptimizationDialog = false },
             title = { Text("电池优化设置") },
-            text = { Text("系统电池优化（Doze）可能在部分设备上暂停后台闹钟，导致报时延迟或无法准时播放。加入电池优化白名单可让报时按计划运行。") },
+            text = { Text("系统省电策略可能延迟提醒。加入电池优化白名单可减少部分限制，仍需在厂商启动管理中允许后台活动。") },
             confirmButton = {
                 Button(onClick = {
                     showBatteryOptimizationDialog = false
@@ -575,11 +618,12 @@ private fun VoiceClockScreen(
 }
 
 @Composable
-private fun MoreActions(onBatteryOptimization: () -> Unit, onSimulation: () -> Unit, onReset: () -> Unit) {
+private fun MoreActions(onBackgroundStatus: () -> Unit, onBatteryOptimization: () -> Unit, onSimulation: () -> Unit, onReset: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { expanded = true }, modifier = Modifier.semantics { contentDescription = "更多操作" }) { Text("•••") }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("后台运行状态") }, onClick = { expanded = false; onBackgroundStatus() })
             DropdownMenuItem(text = { Text("电池优化设置") }, onClick = { expanded = false; onBatteryOptimization() })
             DropdownMenuItem(text = { Text("场景测试") }, onClick = { expanded = false; onSimulation() })
             DropdownMenuItem(text = { Text("恢复默认") }, onClick = { expanded = false; onReset() })
@@ -656,7 +700,14 @@ private fun ClockPreview(
                         if (next == null) "下一次报时" else "下一次报时 · ${dayLabel(now, next)}",
                         color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp,
                     )
-                    if (next != null) Text(countdownText(now, next), color = MaterialTheme.colorScheme.primary, fontSize = 11.sp)
+                    if (next != null) Text(
+                        when {
+                            next > now -> countdownText(now, next)
+                            ClockLogic.shouldPlay(next, now) -> "等待触发"
+                            else -> "计划已过期"
+                        },
+                        color = MaterialTheme.colorScheme.primary, fontSize = 11.sp,
+                    )
                 }
                 Text(
                     next?.let(::announcementTimeLabel) ?: if (settings.announcementsEnabled) "等待安排" else "已暂停",
@@ -735,8 +786,11 @@ private fun SchedulePanel(
         val currentMask = if (currentIsSummer) settings.summerMask else settings.winterMask
         if (!anySchedule) Notice("请先选择时刻，再开启报时。")
         else if (currentMask == 0L) Notice("当前${if (currentIsSummer) "夏季" else "冬季"}作息为空，暂无近期报时。")
+        if (settings.announcementsEnabled && settings.plannedAtMillis == 0L) {
+            Notice("尚未安排系统闹钟，请检查闹钟权限或重新打开应用。")
+        }
         if (!AnnouncementScheduler.canSchedule(androidx.compose.ui.platform.LocalContext.current)) {
-            Notice("需要系统“闹钟和提醒”授权，报时才能准时触发。")
+            Notice("未授权“闹钟和提醒”，将使用非精确调度，可能延迟或漏报。")
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1282,14 +1336,15 @@ private fun SimulationDialog(
 }
 
 private fun upcomingAnnouncements(
-    now: Instant,
+    first: Instant,
     summerStart: MonthDay,
     winterStart: MonthDay,
     summerMask: Long,
     winterMask: Long,
 ): List<Instant> = buildList {
-    var cursor = now
-    repeat(3) {
+    add(first)
+    var cursor = first
+    repeat(2) {
         val next = ClockLogic.nextAnnouncement(cursor, summerStart, winterStart, summerMask, winterMask)
             ?: return@buildList
         add(next)

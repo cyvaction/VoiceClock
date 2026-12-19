@@ -1,42 +1,47 @@
 package com.cyvaction.voiceclock
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
 class BatteryWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
-        BatteryReminder.check(applicationContext, "worker")
-        healAnnouncementAlarm()
-        return Result.success()
-    }
-
-    private suspend fun healAnnouncementAlarm() {
-        val settings = SettingsStore.get(applicationContext)
-        if (!settings.announcementsEnabled) return
-        val plannedAt = settings.plannedAtMillis
-        val now = System.currentTimeMillis()
-        if (plannedAt == 0L || now - plannedAt > HEAL_GRACE_MS) {
-            AnnouncementScheduler.reschedule(applicationContext)
+        try {
+            val settings = applicationContext.voiceClock.scheduler.reschedule()
+            if (!settings.batteryEnabled) return Result.success()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w("BatteryWorker", "Alarm recovery failed", error)
         }
+        try {
+            BatteryReminder.check(applicationContext, "worker")
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w("BatteryWorker", "Battery check failed", error)
+        }
+        return Result.success()
     }
 
     companion object {
         private const val UNIQUE_NAME = "battery_check"
-        private const val HEAL_GRACE_MS = 5 * 60 * 1000L
 
-        fun schedule(context: Context) {
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                UNIQUE_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
-                PeriodicWorkRequestBuilder<BatteryWorker>(15, TimeUnit.MINUTES).build(),
-            )
+        fun sync(context: Context, enabled: Boolean) {
+            val manager = WorkManager.getInstance(context)
+            if (enabled) {
+                manager.enqueueUniquePeriodicWork(
+                    UNIQUE_NAME,
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    PeriodicWorkRequestBuilder<BatteryWorker>(15, TimeUnit.MINUTES).build(),
+                )
+            } else manager.cancelUniqueWork(UNIQUE_NAME)
         }
-
-        fun cancel(context: Context) = WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_NAME)
     }
 }

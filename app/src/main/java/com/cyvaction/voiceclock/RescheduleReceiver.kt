@@ -3,6 +3,7 @@ package com.cyvaction.voiceclock
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -11,16 +12,12 @@ import kotlinx.coroutines.launch
 class RescheduleReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action !in ACTIONS) return
-        if (intent.action in BOOT_ACTIONS) {
-            ResidentService.start(context)
-        }
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                val settings = SettingsStore.get(context)
-                AnnouncementScheduler.reschedule(context)
-                if (settings.batteryEnabled) BatteryWorker.schedule(context)
-                else BatteryWorker.cancel(context)
+                context.voiceClock.syncBackground(allowServiceStart = intent.action in BOOT_ACTIONS)
+            } catch (error: Exception) {
+                Log.w("RescheduleReceiver", "Recovery failed for ${intent.action}", error)
             } finally {
                 pendingResult.finish()
             }

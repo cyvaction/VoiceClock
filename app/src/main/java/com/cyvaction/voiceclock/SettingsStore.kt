@@ -206,10 +206,6 @@ object SettingsStore {
         }
     }
 
-    suspend fun recordBatteryCheck(context: Context, checkedAt: Long) {
-        context.dataStore.edit { it[lastCheckedAtMillisKey] = checkedAt }
-    }
-
     suspend fun setResidentServiceFailed(context: Context, failed: Boolean) {
         context.dataStore.edit { it[residentServiceFailedKey] = failed }
     }
@@ -231,6 +227,7 @@ object SettingsStore {
         expectedRevision: Long,
         expectedRoundId: Long,
         decision: BatteryDecision,
+        checkedAtMillis: Long? = null,
     ): Boolean {
         var applied = false
         context.dataStore.edit {
@@ -243,6 +240,7 @@ object SettingsStore {
                 it[batteryRoundActiveKey] = decision.active
                 it[spokenCountKey] = decision.spokenCount
                 it[lastSpokenAtMillisKey] = decision.lastSpokenAtMillis
+                if (checkedAtMillis != null) it[lastCheckedAtMillisKey] = checkedAtMillis
                 applied = true
             }
         }
@@ -281,6 +279,7 @@ object SettingsStore {
         ) return false
         values[spokenCountKey] = expectedSpokenCount + 1
         values[lastSpokenAtMillisKey] = spokenAtMillis
+        values[lastCheckedAtMillisKey] = spokenAtMillis
         if (sleepWindowStartMillis != null) values[lastSleepWindowStartMillisKey] = sleepWindowStartMillis
         return true
     }

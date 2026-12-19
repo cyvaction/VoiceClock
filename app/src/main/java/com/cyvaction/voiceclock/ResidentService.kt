@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -28,6 +29,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.format.DateTimeFormatter
@@ -61,7 +64,7 @@ class ResidentService : Service() {
                 this,
                 NOTIFICATION_ID,
                 notification("正在读取报时计划"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
             )
         } catch (error: RuntimeException) {
             Log.w("ResidentService", "Foreground promotion rejected", error)
@@ -72,7 +75,7 @@ class ResidentService : Service() {
             return
         }
         current = this
-        isReady = true
+        running.value = true
         serviceScope.launch {
             for (source in checks) {
                 try {
@@ -86,9 +89,14 @@ class ResidentService : Service() {
         }
         serviceScope.launch {
             SettingsStore.flow(this@ResidentService)
-                .map { Triple(it.batteryEnabled, it.batteryRevision, it.threshold) }
+                .map { if (it.needsBackground) Triple(it.batteryEnabled, it.batteryRevision, it.threshold) else null }
                 .distinctUntilChanged()
-                .collect { (enabled, _, newThreshold) ->
+                .collect { monitoring ->
+                    if (monitoring == null) {
+                        stopSelf()
+                        return@collect
+                    }
+                    val (enabled, _, newThreshold) = monitoring
                     threshold = newThreshold
                     VoicePlayer.priority.cancelBattery()
                     if (enabled) {
@@ -96,7 +104,6 @@ class ResidentService : Service() {
                         checks.trySend("settings-or-service-start")
                     } else {
                         stopBatteryMonitoring()
-                        BatteryWorker.cancel(this@ResidentService)
                     }
                 }
         }
@@ -151,7 +158,6 @@ class ResidentService : Service() {
             addAction(Intent.ACTION_POWER_DISCONNECTED)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
         batteryRegistered = true
-        BatteryWorker.schedule(this)
         checkLoop = serviceScope.launch {
             while (isActive) {
                 delay(60_000L) // No wake lock or alarm: deliberately pauses with CPU sleep.
@@ -170,7 +176,7 @@ class ResidentService : Service() {
     }
 
     override fun onDestroy() {
-        isReady = false
+        running.value = false
         current = null
         VoicePlayer.priority.cancelBattery()
         stopBatteryMonitoring()
@@ -179,13 +185,28 @@ class ResidentService : Service() {
         super.onDestroy()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!isReady) return START_NOT_STICKY
+        if (intent == null) {
+            serviceScope.launch {
+                try {
+                    voiceClock.syncBackground(allowServiceStart = false)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w("ResidentService", "Unable to recover schedule after restart", error)
+                }
+            }
+        }
+        return START_STICKY
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
-        @Volatile internal var isReady = false
-            private set
+        private val running = MutableStateFlow(false)
+        internal val ready = running.asStateFlow()
+        internal val isReady get() = ready.value
         @Volatile private var current: ResidentService? = null
 
         fun requestBatteryCheck(source: String) {
@@ -195,15 +216,18 @@ class ResidentService : Service() {
         internal const val CHANNEL_ID = "resident_service"
         private const val NOTIFICATION_ID = 1002
 
-        fun start(context: Context) {
+        fun stop(context: Context) {
+            context.stopService(Intent(context, ResidentService::class.java))
+        }
+
+        suspend fun start(context: Context) {
+            if (isReady) return
             val appContext = context.applicationContext
-            runCatching {
+            try {
                 ContextCompat.startForegroundService(appContext, Intent(appContext, ResidentService::class.java))
-            }.onFailure {
-                Log.w("ResidentService", "Unable to start foreground service", it)
-                CoroutineScope(Dispatchers.IO).launch {
-                    SettingsStore.setResidentServiceFailed(appContext, true)
-                }
+            } catch (error: RuntimeException) {
+                Log.w("ResidentService", "Unable to start foreground service", error)
+                SettingsStore.setResidentServiceFailed(appContext, true)
             }
         }
     }

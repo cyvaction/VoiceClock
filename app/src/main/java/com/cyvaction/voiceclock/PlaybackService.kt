@@ -5,10 +5,13 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,8 +23,7 @@ import java.time.Instant
 class PlaybackService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    override fun onCreate() {
-        super.onCreate()
+    private fun promote() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "语音报时", NotificationManager.IMPORTANCE_LOW),
         )
@@ -35,48 +37,53 @@ class PlaybackService : Service() {
             this,
             NOTIFICATION_ID,
             notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
         )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val rawId = intent?.getIntExtra(EXTRA_RAW_ID, 0) ?: 0
         val plannedAt = intent?.getLongExtra(EXTRA_PLANNED_AT, 0) ?: 0
-        if (rawId == 0 || plannedAt == 0L) {
-            stopSelf(startId)
+        try {
+            promote()
+        } catch (error: RuntimeException) {
+            Log.w("PlaybackService", "Foreground promotion rejected at $plannedAt", error)
+            finishAnnouncement(plannedAt, startId)
             return START_NOT_STICKY
         }
-        VoicePlayer.priority.beginAnnouncement(plannedAt)
+        if (rawId == 0 || plannedAt == 0L) {
+            finishAnnouncement(plannedAt, startId)
+            return START_NOT_STICKY
+        }
         scope.launch {
             val wakeLock = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
-            wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
             try {
-                withTimeoutOrNull(15_000) {
+                wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
+                VoicePlayer.priority.takeOver(plannedAt)
+                val result = withTimeoutOrNull(15_000) {
                     VoicePlayer.play(this@PlaybackService, rawId) {
                         val settings = SettingsStore.get(this@PlaybackService)
-                        val summerStart = ClockLogic.parseStart(settings.summerStart)
-                        val winterStart = ClockLogic.parseStart(settings.winterStart)
-                        val instant = Instant.ofEpochMilli(plannedAt)
-                        settings.announcementsEnabled && summerStart != null && winterStart != null &&
-                            ClockLogic.shouldPlay(instant, Instant.now()) &&
-                            ClockLogic.isAnnouncementEnabled(
-                                instant,
-                                summerStart,
-                                winterStart,
-                                settings.summerMask,
-                                settings.winterMask,
-                            )
+                        settings.isDue(Instant.ofEpochMilli(plannedAt), Instant.now())
                     }
                 }
+                if (result != true) Log.w("PlaybackService", "Announcement at $plannedAt did not complete, timeout=${result == null}")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w("PlaybackService", "Playback failed at $plannedAt", error)
             } finally {
                 if (wakeLock.isHeld) wakeLock.release()
-                VoicePlayer.priority.endAnnouncement(plannedAt)
-                ResidentService.requestBatteryCheck("after-announcement")
-                stopSelf(startId)
+                finishAnnouncement(plannedAt, startId)
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun finishAnnouncement(plannedAt: Long, startId: Int) {
+        VoicePlayer.priority.endAnnouncement(plannedAt)
+        ResidentService.requestBatteryCheck("after-announcement")
+        stopSelf(startId)
     }
 
     override fun onDestroy() {

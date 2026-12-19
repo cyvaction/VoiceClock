@@ -253,13 +253,13 @@
       },
       "announcement_1830.mp3": {
         "source": "speaker/18_30.mp3",
-        "sha256": "F534C4AF62AF15EF23A76CAEFABC2E362C417FF00A1DEE2D86FC202972BAA335",
-        "duration_seconds": 2.208
+        "sha256": "07DA4A9934C2E957A6F059C7F0945633AFC309FCC532D2DEE4E1084ABA9DDF97",
+        "duration_seconds": 2.184
       },
       "announcement_1900.mp3": {
         "source": "speaker/19_00.mp3",
-        "sha256": "D27B0B742C5E618A60770FA589F4535989D3A8A109C3FDC495257E948589E389",
-        "duration_seconds": 2.184
+        "sha256": "1A2BDB249CBF8F03459D36B753B04623ECEF77851919349D49088636E1A62124",
+        "duration_seconds": 2.52
       },
       "announcement_1930.mp3": {
         "source": "speaker/19_30.mp3",

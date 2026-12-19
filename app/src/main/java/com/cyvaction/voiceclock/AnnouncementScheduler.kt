@@ -5,57 +5,103 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.time.Instant
 
-object AnnouncementScheduler {
-    const val EXTRA_PLANNED_AT = "planned_at"
+/** One instance per application. Reconciliation and delivery advance the same persistent plan. */
+internal class AnnouncementScheduler(
+    private val read: suspend () -> AppSettings,
+    private val save: suspend (Long) -> Unit,
+    private val register: (Long) -> Boolean,
+    private val priority: PlaybackPriority,
+    private val now: () -> Instant = Instant::now,
+) {
+    private val mutex = Mutex()
 
-    fun canSchedule(context: Context): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+    suspend fun reschedule(): AppSettings = mutex.withLock {
+        val settings = read()
+        val time = now()
+        val due = settings.plannedAtMillis.takeIf { it > 0 && settings.isDue(Instant.ofEpochMilli(it), time) }
+        replace(settings, time, due)
+    }
 
-    suspend fun reschedule(context: Context, now: Instant = Instant.now()): Instant? {
-        cancel(context)
-        val settings = SettingsStore.get(context)
-        if (settings.announcementsEnabled && settings.summerMask == 0L && settings.winterMask == 0L) {
-            SettingsStore.setAnnouncementsEnabled(context, false)
-            SettingsStore.setPlannedAt(context, 0)
-            return null
+    suspend fun claim(plannedAt: Long, releaseHandoff: () -> Unit = {}): Boolean = mutex.withLock {
+        val settings = read()
+        if (plannedAt <= 0L || settings.plannedAtMillis != plannedAt) return false
+        val time = now()
+        val valid = settings.isDue(Instant.ofEpochMilli(plannedAt), time)
+        if (valid) priority.beginAnnouncement(plannedAt, releaseHandoff)
+        try {
+            replace(settings, time, null)
+            valid
+        } catch (error: Exception) {
+            if (valid) priority.endAnnouncement(plannedAt)
+            throw error
         }
-        val summerStart = ClockLogic.parseStart(settings.summerStart)
-        val winterStart = ClockLogic.parseStart(settings.winterStart)
-        val next = if (settings.announcementsEnabled && summerStart != null && winterStart != null) {
-            ClockLogic.nextAnnouncement(now, summerStart, winterStart, settings.summerMask, settings.winterMask)
+    }
+
+    private suspend fun replace(settings: AppSettings, time: Instant, due: Long?): AppSettings {
+        val summer = ClockLogic.parseStart(settings.summerStart)
+        val winter = ClockLogic.parseStart(settings.winterStart)
+        val next = due ?: if (settings.announcementsEnabled && summer != null && winter != null) {
+            ClockLogic.nextAnnouncement(time, summer, winter, settings.summerMask, settings.winterMask)?.toEpochMilli()
         } else null
-        if (next == null) {
-            SettingsStore.setPlannedAt(context, 0)
-            return null
-        }
 
-        SettingsStore.setPlannedAt(context, next.toEpochMilli())
-        return try {
-            val alarmManager = context.getSystemService(AlarmManager::class.java)
-            val operation = pendingIntent(context, next.toEpochMilli())
-            if (canSchedule(context)) {
-                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.toEpochMilli(), operation)
+        // A PendingIntent token alone does not prove that AlarmManager still has its alarm.
+        return withContext(NonCancellable) {
+            val scheduled = register(next ?: 0L)
+            val plan = if (scheduled) next ?: 0L else due ?: 0L
+            if (plan != settings.plannedAtMillis) save(plan)
+            settings.copy(plannedAtMillis = plan)
+        }
+    }
+
+    companion object {
+        const val EXTRA_PLANNED_AT = "planned_at"
+
+        fun canSchedule(context: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+
+        fun create(context: Context) = AnnouncementScheduler(
+            read = { SettingsStore.get(context) },
+            save = { SettingsStore.setPlannedAt(context, it) },
+            register = { registerAlarm(context, it) },
+            priority = VoicePlayer.priority,
+        )
+
+        private fun registerAlarm(context: Context, at: Long): Boolean = try {
+            val manager = context.getSystemService(AlarmManager::class.java)
+            val intent = Intent(context, AnnouncementReceiver::class.java)
+            if (at == 0L) {
+                PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
+                    ?.let { manager.cancel(it) }
             } else {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next.toEpochMilli(), operation)
+                val operation = PendingIntent.getBroadcast(
+                    context, 0, intent.putExtra(EXTRA_PLANNED_AT, at),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                if (canSchedule(context)) {
+                    manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, operation)
+                } else {
+                    manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, operation)
+                }
             }
-            next
-        } catch (_: SecurityException) {
-            SettingsStore.setPlannedAt(context, 0)
-            null
+            true
+        } catch (error: RuntimeException) {
+            Log.w("AnnouncementScheduler", "Unable to update alarm at $at", error)
+            false
         }
     }
+}
 
-    fun cancel(context: Context) {
-        context.getSystemService(AlarmManager::class.java).cancel(pendingIntent(context, 0))
-    }
-
-    private fun pendingIntent(context: Context, plannedAtMillis: Long) = PendingIntent.getBroadcast(
-        context,
-        0,
-        Intent(context, AnnouncementReceiver::class.java).putExtra(EXTRA_PLANNED_AT, plannedAtMillis),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
+internal fun AppSettings.isDue(planned: Instant, time: Instant): Boolean {
+    if (!announcementsEnabled || !ClockLogic.shouldPlay(planned, time)) return false
+    val summer = ClockLogic.parseStart(summerStart) ?: return false
+    val winter = ClockLogic.parseStart(winterStart) ?: return false
+    return ClockLogic.isAnnouncementEnabled(planned, summer, winter, summerMask, winterMask)
 }

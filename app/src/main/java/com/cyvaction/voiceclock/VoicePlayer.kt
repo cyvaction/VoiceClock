@@ -27,11 +27,13 @@ object VoicePlayer {
         context: Context,
         @RawRes rawId: Int,
         lowPriority: Boolean = false,
+        onFailure: (String) -> Unit = {},
         canStart: suspend () -> Boolean = { true },
     ): Boolean = coroutineScope {
-        val playback = async(start = CoroutineStart.LAZY) { playLocked(context, rawId, canStart) }
+        val playback = async(start = CoroutineStart.LAZY) { playLocked(context, rawId, onFailure, canStart) }
         if (lowPriority && !priority.registerBattery(playback)) {
             playback.cancel()
+            onFailure("已有播放任务")
             return@coroutineScope false
         }
         try {
@@ -47,13 +49,19 @@ object VoicePlayer {
     private suspend fun playLocked(
         context: Context,
         @RawRes rawId: Int,
+        onFailure: (String) -> Unit,
         canStart: suspend () -> Boolean,
     ): Boolean = mutex.withLock {
         if (!canStart()) return false
         val audio = context.getSystemService(AudioManager::class.java)
-        if (audio.ringerMode == AudioManager.RINGER_MODE_SILENT ||
-            audio.getStreamVolume(AudioManager.STREAM_ALARM) == 0
-        ) return false
+        if (audio.ringerMode == AudioManager.RINGER_MODE_SILENT) {
+            onFailure("系统静音")
+            return false
+        }
+        if (audio.getStreamVolume(AudioManager.STREAM_ALARM) == 0) {
+            onFailure("闹钟音量为零")
+            return false
+        }
 
         var player: MediaPlayer? = null
         var completed: CompletableDeferred<Boolean>? = null
@@ -75,7 +83,10 @@ object VoicePlayer {
             .build()
         val focus = audio.requestAudioFocus(focusRequest)
         Log.i("VoicePlayer", "focus=$focus raw=$rawId")
-        if (focus != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
+        if (focus != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            onFailure("未取得音频焦点")
+            return false
+        }
 
         try {
             suspend fun playResource(@RawRes id: Int, speed: Float): Boolean {
@@ -100,7 +111,9 @@ object VoicePlayer {
                 }
             }
 
-            playResource(R.raw.chime, 1f) && playResource(rawId, SPEECH_SPEED)
+            val success = playResource(R.raw.chime, 1f) && playResource(rawId, SPEECH_SPEED)
+            if (!success) onFailure(if (focusLost.get()) "音频焦点被抢占" else "音频播放失败")
+            success
         } finally {
             runCatching { player?.stop() }
             player?.release()

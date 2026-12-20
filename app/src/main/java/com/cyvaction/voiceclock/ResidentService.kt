@@ -45,8 +45,14 @@ class ResidentService : Service() {
     private var threshold = 25
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            BatteryReminder.cancelIfRecovered(context, threshold)
-            checks.trySend("battery-event")
+            when (intent.action) {
+                Intent.ACTION_SCREEN_ON -> checks.trySend("screen-on")
+                Intent.ACTION_USER_PRESENT -> checks.trySend("user-present")
+                else -> {
+                    BatteryReminder.cancelIfRecovered(context, threshold)
+                    checks.trySend("battery-event")
+                }
+            }
         }
     }
 
@@ -156,6 +162,8 @@ class ResidentService : Service() {
             addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
         batteryRegistered = true
         checkLoop = serviceScope.launch {

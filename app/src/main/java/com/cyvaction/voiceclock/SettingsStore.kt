@@ -38,6 +38,7 @@ data class AppSettings(
     val lastSpokenAtMillis: Long = 0,
     val lastSleepWindowStartMillis: Long = 0,
     val lastCheckedAtMillis: Long = 0,
+    val batteryCheckLog: String = "",
     val batteryRevision: Long = 0,
     val residentServiceFailed: Boolean = false,
 )
@@ -62,6 +63,7 @@ object SettingsStore {
     private val lastSpokenAtMillisKey = longPreferencesKey("last_spoken_at")
     private val lastSleepWindowStartMillisKey = longPreferencesKey("last_sleep_window_start")
     private val lastCheckedAtMillisKey = longPreferencesKey("last_checked_at")
+    private val batteryCheckLogKey = stringPreferencesKey("battery_check_log")
     private val batteryRevisionKey = longPreferencesKey("battery_revision")
     private val residentServiceFailedKey = booleanPreferencesKey("resident_service_failed")
     private val validMask = (1L shl 48) - 1
@@ -100,6 +102,7 @@ object SettingsStore {
             lastSpokenAtMillis = values[lastSpokenAtMillisKey] ?: 0,
             lastSleepWindowStartMillis = values[lastSleepWindowStartMillisKey] ?: 0,
             lastCheckedAtMillis = values[lastCheckedAtMillisKey] ?: 0,
+            batteryCheckLog = values[batteryCheckLogKey].orEmpty(),
             batteryRevision = values[batteryRevisionKey] ?: 0,
             residentServiceFailed = values[residentServiceFailedKey] ?: false,
         )
@@ -226,21 +229,25 @@ object SettingsStore {
         context: Context,
         expectedRevision: Long,
         expectedRoundId: Long,
-        decision: BatteryDecision,
+        decision: BatteryDecision?,
         checkedAtMillis: Long? = null,
+        checkLog: String? = null,
     ): Boolean {
         var applied = false
         context.dataStore.edit {
             if ((it[batteryEnabledKey] ?: false) && (it[batteryRevisionKey] ?: 0) == expectedRevision &&
                 (it[batteryRoundIdKey] ?: 0) == expectedRoundId
             ) {
-                if ((it[batteryRoundActiveKey] ?: false) != decision.active) {
-                    it[batteryRoundIdKey] = expectedRoundId + 1
+                if (decision != null) {
+                    if ((it[batteryRoundActiveKey] ?: false) != decision.active) {
+                        it[batteryRoundIdKey] = expectedRoundId + 1
+                    }
+                    it[batteryRoundActiveKey] = decision.active
+                    it[spokenCountKey] = decision.spokenCount
+                    it[lastSpokenAtMillisKey] = decision.lastSpokenAtMillis
                 }
-                it[batteryRoundActiveKey] = decision.active
-                it[spokenCountKey] = decision.spokenCount
-                it[lastSpokenAtMillisKey] = decision.lastSpokenAtMillis
                 if (checkedAtMillis != null) it[lastCheckedAtMillisKey] = checkedAtMillis
+                if (checkLog != null) it[batteryCheckLogKey] = checkLog
                 applied = true
             }
         }
@@ -254,11 +261,13 @@ object SettingsStore {
         expectedRoundId: Long,
         spokenAtMillis: Long,
         sleepWindowStartMillis: Long?,
+        checkLog: String,
     ): Boolean {
         var committed = false
         context.dataStore.edit {
             committed = commitBatterySuccess(it, expectedRevision, expectedSpokenCount, expectedRoundId,
                 spokenAtMillis, sleepWindowStartMillis)
+            if (committed) it[batteryCheckLogKey] = checkLog
         }
         return committed
     }

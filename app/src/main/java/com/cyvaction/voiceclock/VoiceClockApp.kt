@@ -11,6 +11,7 @@ class VoiceClockApp : Application() {
 
     internal suspend fun syncBackground(allowServiceStart: Boolean): AppSettings = syncMutex.withLock {
         val settings = scheduler.reschedule()
+        RescheduleReceiver.syncBatteryRecheck(this, settings.batteryEnabled)
         BatteryWorker.sync(this, settings.needsBackground)
         if (!settings.needsBackground) ResidentService.stop(this)
         else if (allowServiceStart) ResidentService.start(this)

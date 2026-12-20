@@ -1,9 +1,6 @@
 package com.cyvaction.voiceclock
 
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -21,10 +18,6 @@ object BatteryReminder {
     private var lastRevision = -1L
     private var lastCheckElapsed = 0L
     private const val WAKE_LOCK_TIMEOUT_MS = 17_000L
-    private val VALID_STATUSES = setOf(
-        BatteryManager.BATTERY_STATUS_CHARGING, BatteryManager.BATTERY_STATUS_DISCHARGING,
-        BatteryManager.BATTERY_STATUS_NOT_CHARGING, BatteryManager.BATTERY_STATUS_FULL,
-    )
 
     suspend fun check(context: Context, source: String) = mutex.withLock {
         var settings = SettingsStore.get(context)
@@ -38,28 +31,43 @@ object BatteryReminder {
     }
 
     fun cancelIfRecovered(context: Context, threshold: Int) {
-        if (readSnapshot(context)?.isEligible(threshold) == false) {
+        if (BatterySnapshot.read(context).isEligible(threshold) == false) {
             recoveryPending.set(true) // Preserve a brief charge/recovery event even if checks coalesce.
             VoicePlayer.priority.cancelBattery()
         }
     }
 
     private suspend fun runBatteryCheck(applicationContext: Context, settings: AppSettings, source: String) {
-        val snapshot = readSnapshot(applicationContext) ?: return
+        val snapshot = BatterySnapshot.read(applicationContext)
         val elapsed = SystemClock.elapsedRealtime()
-        if ((source == "battery-event" || source == "resident-timer" || source == "worker") &&
+        if (source != "after-announcement" && source != "settings-or-service-start" &&
             lastSnapshot == snapshot && lastRevision == settings.batteryRevision && elapsed - lastCheckElapsed < 5_000L
         ) return
+        val changed = lastSnapshot?.powered != snapshot.powered || lastRevision != settings.batteryRevision
         lastSnapshot = snapshot
         lastRevision = settings.batteryRevision
         lastCheckElapsed = elapsed
         val checkedAt = Instant.now()
+        val at = checkedAt.toEpochMilli()
+        fun history(reason: String, time: Long = at) =
+            settings.checkLog(time, checkSource(source), snapshot.description(), reason)
+
+        val eligible = snapshot.isEligible(settings.threshold)
+        if (eligible == null) {
+            if (changed || at - settings.lastCheckedAtMillis >= 300_000L ||
+                !settings.batteryCheckLog.substringBefore('\n').endsWith("读数无效")
+            ) {
+                SettingsStore.applyBatteryDecision(applicationContext, settings.batteryRevision,
+                    settings.batteryRoundId, null, at, history("读数无效"))
+            }
+            return
+        }
         if (Log.isLoggable(TAG, Log.DEBUG)) {
-            Log.d(TAG, "check source=$source level=${snapshot.level}/${snapshot.scale} count=${settings.spokenCount}")
+            Log.d(TAG, "check source=$source level=${snapshot.description()} count=${settings.spokenCount}")
         }
         val decision = ClockLogic.batteryDecision(
             now = checkedAt,
-            eligible = snapshot.isEligible(settings.threshold),
+            eligible = eligible,
             maxReminders = settings.maxReminders,
             intervalMinutes = settings.intervalMinutes,
             sleepEnabled = settings.sleepEnabled,
@@ -70,67 +78,78 @@ object BatteryReminder {
             lastSpokenAtMillis = settings.lastSpokenAtMillis,
             lastSleepWindowStartMillis = settings.lastSleepWindowStartMillis,
         )
-        if (settings.shouldSaveCheck(decision, checkedAt.toEpochMilli(), MainActivity.isVisible) &&
+        val deferred = when {
+            snapshot.powered -> "外部供电或已充满"
+            !eligible -> "未低于阈值"
+            decision.spokenCount >= settings.maxReminders -> "本轮已达上限"
+            !decision.shouldPlay && decision.sleepWindowStartMillis != null -> "睡眠时段已提醒"
+            !decision.shouldPlay -> "未到提醒间隔"
+            !(ResidentService.isReady || MainActivity.isVisible) -> "前台服务未就绪"
+            batteryMustYield(settings, at, VoicePlayer.priority.isAnnouncementPending()) -> "等待报时结束"
+            else -> null
+        }
+        val save = changed || source == "non-wakeup" ||
+            settings.shouldSaveCheck(decision, at, MainActivity.isVisible) ||
+            (deferred != null && !settings.batteryCheckLog.substringBefore('\n').endsWith(" · $deferred"))
+        if (save &&
             !SettingsStore.applyBatteryDecision(applicationContext, settings.batteryRevision, settings.batteryRoundId,
-                decision, checkedAt.toEpochMilli())
+                decision, at, history(deferred ?: "准备提醒"))
         ) return
-        if (!decision.shouldPlay) return
+        if (deferred != null) return
 
         val roundId = settings.batteryRoundId + if (settings.batteryRoundActive != decision.active) 1 else 0
-        if (!(ResidentService.isReady || MainActivity.isVisible) || batteryMustYield(settings, checkedAt.toEpochMilli(), VoicePlayer.priority.isAnnouncementPending())) {
-            if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "deferred source=$source")
-            return
-        }
         val wakeLock = applicationContext.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VoiceClock:battery")
         wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
+        var failure = "播放中断或条件已变化"
         val played = try {
             withTimeoutOrNull(15_000) {
-                VoicePlayer.play(applicationContext, R.raw.battery_low, lowPriority = true) {
+                VoicePlayer.play(applicationContext, R.raw.battery_low, lowPriority = true, onFailure = { failure = it }) {
                     val latest = SettingsStore.get(applicationContext)
                     latest.batteryEnabled && latest.batteryRevision == settings.batteryRevision &&
                         latest.batteryRoundActive && latest.batteryRoundId == roundId && latest.spokenCount == decision.spokenCount &&
                         (ResidentService.isReady || MainActivity.isVisible) && !recoveryPending.get() &&
                         !batteryMustYield(latest, System.currentTimeMillis(), VoicePlayer.priority.isAnnouncementPending()) &&
-                        readSnapshot(applicationContext)?.isEligible(latest.threshold) == true
+                        BatterySnapshot.read(applicationContext).isEligible(latest.threshold) == true
                 }
-            } == true
+            }
         } finally {
             if (wakeLock.isHeld) wakeLock.release()
         }
-        if (played && !recoveryPending.get() && readSnapshot(applicationContext)?.isEligible(settings.threshold) == true) {
+        val finishedAt = System.currentTimeMillis()
+        if (played == true && !recoveryPending.get() && BatterySnapshot.read(applicationContext).isEligible(settings.threshold) == true) {
             val committed = SettingsStore.commitBatterySuccess(
                 applicationContext,
                 settings.batteryRevision,
                 decision.spokenCount,
                 roundId,
-                System.currentTimeMillis(),
+                finishedAt,
                 decision.sleepWindowStartMillis,
+                history("已提醒 ${decision.spokenCount + 1}/${settings.maxReminders} 次", finishedAt),
             )
             Log.i(TAG, "played source=$source committed=$committed count=${decision.spokenCount + 1}")
         } else {
+            if (played == null) failure = "播放超时"
+            if (save || !settings.batteryCheckLog.substringBefore('\n').endsWith(" · $failure")) {
+                SettingsStore.applyBatteryDecision(applicationContext, settings.batteryRevision, roundId,
+                    null, finishedAt, history(failure, finishedAt))
+            }
             Log.i(TAG, "not completed source=$source; count unchanged")
         }
     }
 
-    private fun readSnapshot(applicationContext: Context): BatterySnapshot? {
-        val intent = applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            ?: return null
-        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1)
-        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-        if (level < 0 || scale <= 0 || plugged < 0 || status !in VALID_STATUSES) return null
-        return BatterySnapshot(level, scale, plugged, status)
+    private fun checkSource(source: String) = when (source) {
+        "battery-event" -> "电池事件"
+        "resident-timer" -> "常驻检查"
+        "screen-on" -> "亮屏"
+        "user-present" -> "解锁"
+        "non-wakeup" -> "非唤醒复查"
+        "worker" -> "周期任务"
+        "after-announcement" -> "报时结束"
+        "settings-or-service-start" -> "设置或服务启动"
+        "activity-resumed" -> "打开应用"
+        else -> source
     }
-
-    private data class BatterySnapshot(val level: Int, val scale: Int, val plugged: Int, val status: Int) {
-        fun isEligible(threshold: Int): Boolean =
-            plugged == 0 && status != BatteryManager.BATTERY_STATUS_CHARGING &&
-                status != BatteryManager.BATTERY_STATUS_FULL &&
-                ClockLogic.isBelowThreshold(level, scale, threshold)
-    }
-
 }
 
 // Persist transitions immediately. Unchanged background checks only need a periodic timestamp.

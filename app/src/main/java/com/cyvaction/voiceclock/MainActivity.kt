@@ -568,7 +568,7 @@ private fun VoiceClockScreen(
             onDismissRequest = { showBackgroundStatus = false },
             title = { Text("后台运行状态") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("常驻服务 · $service")
                     Text("通知 · " + if (notificationsVisible) "已开启" else "未开启")
                     Text(residentNotificationText(settings.announcementsEnabled, settings.plannedAtMillis))
@@ -579,6 +579,13 @@ private fun VoiceClockScreen(
                     Text(if (exempt) "已加入电池优化白名单" else "受系统电池优化管理")
                     if (restricted) Text("系统已限制本应用后台运行")
                     Text("华为 / 荣耀可在启动管理中允许自启动、关联启动和后台活动，并锁定最近任务。强行停止后请重新打开应用。")
+                    if (settings.batteryCheckLog.isNotEmpty()) {
+                        HorizontalDivider()
+                        Text("电量检查记录（相同结果合并）", style = MaterialTheme.typography.titleSmall)
+                        for (entry in settings.batteryCheckLog.lines()) {
+                            Text(entry, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                 }
             },
             confirmButton = { TextButton(onClick = { showBackgroundStatus = false }) { Text("关闭") } },

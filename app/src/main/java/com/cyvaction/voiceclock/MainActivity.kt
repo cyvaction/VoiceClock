@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.NotificationManager
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -135,7 +136,6 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val settings = voiceClock.syncBackground(allowServiceStart = true)
-                if (settings.needsBackground && isVisible) requestNotificationPermission()
                 if (settings.batteryEnabled) ResidentService.requestBatteryCheck("activity-resumed")
             } catch (error: IOException) {
                 Log.w("MainActivity", "Unable to restore reminders", error)
@@ -195,7 +195,13 @@ private fun VoiceClockScreen(
     var showSeasonDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
     var showSimulationDialog by remember { mutableStateOf(false) }
-    var showBatteryOptimizationDialog by remember { mutableStateOf(false) }
+    val setupPrefs = remember(context) { context.getSharedPreferences("background_setup", Context.MODE_PRIVATE) }
+    val installedAt = remember(context) {
+        context.packageManager.getPackageInfo(context.packageName, 0).firstInstallTime
+    }
+    var showBackgroundSetup by rememberSaveable {
+        mutableStateOf(setupPrefs.getLong("shown_install", -1L) != installedAt)
+    }
     var showBackgroundStatus by remember { mutableStateOf(false) }
     var simulation by remember { mutableStateOf(SimulationState()) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
@@ -210,8 +216,12 @@ private fun VoiceClockScreen(
     var sleepError by remember { mutableStateOf("") }
     var thresholdDraft by remember(settings.threshold) { mutableFloatStateOf(settings.threshold.toFloat()) }
 
-    LaunchedEffect(settings.announcementsEnabled) {
-        if (settings.announcementsEnabled) onRequestNotificationPermission()
+    LaunchedEffect(showBackgroundSetup, settings.needsBackground) {
+        if (showBackgroundSetup) {
+            setupPrefs.edit { putLong("shown_install", installedAt) }
+        } else if (settings.needsBackground) {
+            onRequestNotificationPermission()
+        }
     }
 
     val owner = LocalLifecycleOwner.current
@@ -408,7 +418,6 @@ private fun VoiceClockScreen(
                                     save {
                                         SettingsStore.setBatteryEnabled(context, enabled)
                                         reschedule()
-                                        if (enabled) onRequestNotificationPermission()
                                     }
                                 },
                                 onThresholdChange = { thresholdDraft = it },
@@ -457,14 +466,7 @@ private fun VoiceClockScreen(
                             Text(if (saveStatus == "已自动保存") "✓ $saveStatus" else saveStatus, modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             MoreActions(
                                 onBackgroundStatus = { showBackgroundStatus = true },
-                                onBatteryOptimization = {
-                                    val pm = context.getSystemService(PowerManager::class.java)
-                                    if (pm.isIgnoringBatteryOptimizations(context.packageName)) {
-                                        Toast.makeText(context, "已加入电池优化白名单", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        showBatteryOptimizationDialog = true
-                                    }
-                                },
+                                onBackgroundSetup = { showBackgroundSetup = true },
                                 onSimulation = { showSimulationDialog = true },
                                 onReset = { showResetDialog = true },
                             )
@@ -583,27 +585,8 @@ private fun VoiceClockScreen(
         )
     }
 
-    if (showBatteryOptimizationDialog) {
-        AlertDialog(
-            onDismissRequest = { showBatteryOptimizationDialog = false },
-            title = { Text("电池优化设置") },
-            text = { Text("系统省电策略可能延迟提醒。加入电池优化白名单可减少部分限制，仍需在厂商启动管理中允许后台活动。") },
-            confirmButton = {
-                Button(onClick = {
-                    showBatteryOptimizationDialog = false
-                    runCatching {
-                        context.startActivity(
-                            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                data = ("package:" + context.packageName).toUri()
-                            },
-                        )
-                    }.onFailure {
-                        Toast.makeText(context, "无法打开电池优化设置", Toast.LENGTH_SHORT).show()
-                    }
-                }) { Text("去设置") }
-            },
-            dismissButton = { TextButton(onClick = { showBatteryOptimizationDialog = false }) { Text("取消") } },
-        )
+    if (showBackgroundSetup) {
+        BackgroundSetupDialog { showBackgroundSetup = false }
     }
 
     SimulationDialog(
@@ -618,13 +601,13 @@ private fun VoiceClockScreen(
 }
 
 @Composable
-private fun MoreActions(onBackgroundStatus: () -> Unit, onBatteryOptimization: () -> Unit, onSimulation: () -> Unit, onReset: () -> Unit) {
+private fun MoreActions(onBackgroundStatus: () -> Unit, onBackgroundSetup: () -> Unit, onSimulation: () -> Unit, onReset: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { expanded = true }, modifier = Modifier.semantics { contentDescription = "更多操作" }) { Text("•••") }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(text = { Text("后台运行状态") }, onClick = { expanded = false; onBackgroundStatus() })
-            DropdownMenuItem(text = { Text("电池优化设置") }, onClick = { expanded = false; onBatteryOptimization() })
+            DropdownMenuItem(text = { Text("后台运行设置") }, onClick = { expanded = false; onBackgroundSetup() })
             DropdownMenuItem(text = { Text("场景测试") }, onClick = { expanded = false; onSimulation() })
             DropdownMenuItem(text = { Text("恢复默认") }, onClick = { expanded = false; onReset() })
         }
